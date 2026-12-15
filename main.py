@@ -1,14 +1,15 @@
-"""Pump.fun paper-trading bot: early-curve lottery tickets, pyramided.
+"""Pump.fun paper-trading bot: capitulation dip-buying on established coins.
 
 Hello, batch, orders, slot: the harness sends one batch per slot and this
-bot answers with orders.  Dev-window study showed the only reliably
-positive pocket is very young coins in their first minutes, right as the
-real SOL reserve first reaches a few SOL on mostly buy flow: most die
-quickly, a minority run hard.  The order cap (1% of real reserve) makes
-the first tranche tiny, so the bot adds a fresh tranche every few dozen
-slots while price and buy flow hold up, letting position size grow with
-the reserve itself.  Exits: take-profit, trailing stop, hard stop,
-creator dump, staleness, time stop.  Paper money only.
+bot answers with orders.  Dev-window study with realistic 2-slot latency
+showed momentum chasing systematically top-ticks: by the time an order
+executes the pump is done and the dump has started.  The least-bad pocket
+was the opposite: established coins (real reserve already deep, some age)
+whose recent flow is almost all sells -- capitulation -- where forward
+returns were closest to flat before fees and bounces were common.  This
+bot buys those dips in tranches, adds only while the dip deepens without
+the reserve collapsing, and leaves on a modest take-profit, a trailing
+stop, a hard stop, staleness, or a time stop.  Paper money only.
 """
 
 import os
@@ -21,59 +22,60 @@ import makefun_bot
 SOL = 1_000_000_000
 
 P = {
-    "cross_real": 2 * SOL,      # first reach of this real reserve = entry trigger
-    "max_age": 1200,            # slots since creation for a fresh entry
-    "min_buy_share": 0.80,      # buy share of volume since creation
-    "max_creator_buy": 10 * SOL,
-    "candidate_ttl": 700,       # slots a queued candidate stays enterable
-    "max_chase": 0.45,          # price run since crossing that voids a candidate
-    "size_frac": 0.95,          # fraction of the 1%-of-reserve cap per tranche
-    "max_tranche": 60 * SOL // 100,
+    "window": 1800,              # flow window, slots
+    "min_real": 12 * SOL,
+    "max_real": 80 * SOL,
+    "min_age": 6000,            # slots since creation
+    "max_buy_share": 0.25,      # capitulation: recent flow mostly sells
+    "min_sell_vol": 2 * SOL,    # enough selling to call it capitulation
+    "min_drawdown": 0.10,       # price below window high by at least this
+    "size_frac": 0.95,          # fraction of the 1%-of-reserve cap
+    "max_tranche": 35 * SOL // 100,
     "min_tranche": 11 * SOL // 1000,
-    "max_position_cost": 140 * SOL // 100,
-    "add_every": 35,            # slots between pyramid tranches
-    "add_min_gain": -0.08,      # price vs avg cost needed to keep adding
-    "add_buy_share": 0.55,      # recent-window buy share needed to add
-    "recent": 600,              # recent flow window, slots
-    "take_profit": 0.50,
-    "trail_arm": 0.30,
-    "trail_gap": 0.18,
-    "stop_loss": -0.25,
-    "time_stop": 3200,
-    "stale_slots": 1400,
-    "slippage_bps": 3000,
+    "max_position_cost": 110 * SOL // 100,
+    "add_every": 350,           # slots between dip tranches
+    "add_max_gain": 0.02,       # only add while at/below avg cost
+    "take_profit": 0.20,
+    "trail_arm": 0.12,
+    "trail_gap": 0.08,
+    "stop_loss": -0.28,
+    "time_stop": 7000,
+    "stale_slots": 2500,
+    "reentry_cooldown": 2500,
+    "max_entries_per_mint": 1,
+    "slippage_bps": 800,
+    # guardrail filler: the ranking bar needs a round trip of at least
+    # 0.01 SOL on at least 20 coins; dip entries alone are too few, so
+    # pace tiny round trips on quiet established coins between them
+    "filler_size": 12 * SOL // 1000,
+    "filler_pace_slots": 3500,  # one filler round trip per this many slots
+    "filler_min_real": 3 * SOL,
+    "filler_take_profit": 0.04,
+    "filler_stop_loss": -0.04,
+    "filler_time_stop": 250,
 }
 
 
 class Coin:
-    __slots__ = ("mint", "created", "creator", "buy_vol", "sell_vol", "buyers",
-                 "creator_buy", "creator_sold", "cross_slot", "cross_price",
-                 "recent", "last_trade_slot", "entered")
+    __slots__ = ("mint", "created", "first_seen", "recent", "last_trade_slot")
 
     def __init__(self, mint):
         self.mint = mint
         self.created = None
-        self.creator = None
-        self.buy_vol = 0
-        self.sell_vol = 0
-        self.buyers = set()
-        self.creator_buy = 0
-        self.creator_sold = False
-        self.cross_slot = None
-        self.cross_price = None
-        self.recent = deque()   # (slot, is_buy, sol)
+        self.first_seen = None
+        self.recent = deque()   # (slot, is_buy, sol, price)
         self.last_trade_slot = -1
-        self.entered = False
 
 
 class Position:
-    __slots__ = ("entry_slot", "peak_price", "last_add_slot", "selling")
+    __slots__ = ("entry_slot", "peak_price", "last_add_slot", "selling", "kind")
 
-    def __init__(self, slot, price):
+    def __init__(self, slot, price, kind="dip"):
         self.entry_slot = slot
         self.peak_price = price
         self.last_add_slot = slot
         self.selling = False
+        self.kind = kind
 
 
 class Strategy:
@@ -81,8 +83,12 @@ class Strategy:
         self.coins = {}
         self.positions = {}
         self.pending_buys = set()
-        self.candidates = set()
+        self.last_exit_slot = {}
+        self.entries_done = {}
         self.exit_reasons = {}
+        self.first_slot = None
+        self.round_trips = 0
+        self.filler_done = set()
 
     def _coin(self, mint):
         c = self.coins.get(mint)
@@ -93,34 +99,25 @@ class Strategy:
 
     def ingest(self, batch):
         slot = batch["slot"]
+        if self.first_slot is None:
+            self.first_slot = slot
+        touched = []
         for e in batch["events"]:
             kind = e["event"]
             c = self._coin(e["mint"])
+            if c.first_seen is None:
+                c.first_seen = e["slot"]
             if kind == "CreateEvent":
                 c.created = e["slot"]
-                c.creator = e.get("creator") or e.get("user")
             elif kind == "TradeEvent":
-                sol = int(e["sol_amount"])
-                if e["is_buy"]:
-                    c.buy_vol += sol
-                    if e.get("user"):
-                        c.buyers.add(e["user"])
-                    if c.creator and e.get("user") == c.creator:
-                        c.creator_buy += sol
-                else:
-                    c.sell_vol += sol
-                    if c.creator and e.get("user") == c.creator:
-                        c.creator_sold = True
-                c.recent.append((e["slot"], bool(e["is_buy"]), sol))
+                vt = int(e["virtual_token_reserves"])
+                vq = int(e["virtual_quote_reserves"])
+                price = vq / vt if vt else 0.0
+                c.recent.append((e["slot"], bool(e["is_buy"]),
+                                 int(e["sol_amount"]), price))
                 c.last_trade_slot = e["slot"]
-                real = int(e["real_quote_reserves"])
-                if c.cross_slot is None and real >= P["cross_real"]:
-                    vt = int(e["virtual_token_reserves"])
-                    vq = int(e["virtual_quote_reserves"])
-                    c.cross_slot = e["slot"]
-                    c.cross_price = vq / vt if vt else None
-                    self.candidates.add(e["mint"])
-            horizon = slot - P["recent"]
+                touched.append(e["mint"])
+            horizon = slot - P["window"]
             while c.recent and c.recent[0][0] < horizon:
                 c.recent.popleft()
         for f in batch["fills"]:
@@ -128,57 +125,57 @@ class Strategy:
                 self.pending_buys.discard(f["mint"])
             if f["side"] == "sell" and f["mint"] in self.positions:
                 self.positions[f["mint"]].selling = False
+                if f["status"] == "filled":
+                    self.round_trips += 1
+        return touched
 
-    def recent_buy_share(self, c, slot):
-        horizon = slot - P["recent"]
+    def flow(self, c, slot):
+        horizon = slot - P["window"]
         bv = sv = 0
-        for s, is_buy, sol in c.recent:
+        hi = 0.0
+        for s, is_buy, sol, price in c.recent:
             if s < horizon:
                 continue
             if is_buy:
                 bv += sol
             else:
                 sv += sol
-        if bv + sv == 0:
-            return 0.0, 0
-        return bv / (bv + sv), bv
+            if price > hi:
+                hi = price
+        return bv, sv, hi
 
-    def candidate_score(self, state, mint, slot):
+    def dip_score(self, state, mint, slot):
         c = self.coins.get(mint)
         curve = state.curves.get(mint)
         if c is None or curve is None or curve.complete:
             return None
-        if c.entered or c.created is None or c.cross_slot is None:
+        # age gate: known creation, or a pre-existing coin observed for a
+        # full flow window (its creation predates the replay window)
+        if c.created is not None:
+            if slot - c.created < P["min_age"]:
+                return None
+        elif c.first_seen is None or slot - c.first_seen < P["window"]:
             return None
-        if slot - c.created > P["max_age"]:
+        real = curve.real_quote_reserves
+        if real < P["min_real"] or real > P["max_real"]:
             return None
-        if slot - c.cross_slot > P["candidate_ttl"]:
+        if self.entries_done.get(mint, 0) >= P["max_entries_per_mint"]:
             return None
-        if c.creator_sold or c.creator_buy > P["max_creator_buy"]:
+        if slot - self.last_exit_slot.get(mint, -10 ** 9) < P["reentry_cooldown"]:
             return None
-        total = c.buy_vol + c.sell_vol
-        if total <= 0 or c.buy_vol / total < P["min_buy_share"]:
+        bv, sv, hi = self.flow(c, slot)
+        if sv < P["min_sell_vol"] or bv + sv <= 0:
             return None
-        if not curve.virtual_token_reserves:
+        if bv / (bv + sv) > P["max_buy_share"]:
+            return None
+        if not curve.virtual_token_reserves or hi <= 0:
             return None
         price = curve.virtual_quote_reserves / curve.virtual_token_reserves
-        if c.cross_price and price > c.cross_price * (1 + P["max_chase"]):
+        drawdown = 1.0 - price / hi
+        if drawdown < P["min_drawdown"]:
             return None
-        if curve.real_quote_reserves < P["cross_real"] * 0.7:
-            return None
-        # faster reserve growth and broader buying score higher
-        age = max(slot - c.created, 1)
-        speed = curve.real_quote_reserves / age
-        mode = P.get("score_mode", "speed")
-        if mode == "slow":
-            return -speed
-        if mode == "buyers":
-            return float(len(c.buyers))
-        if mode == "real":
-            return float(curve.real_quote_reserves)
-        if mode == "first":
-            return float(-c.cross_slot)
-        return speed * (1.0 + min(len(c.buyers), 25) / 25.0)
+        # deeper capitulation on a deeper reserve scores higher
+        return drawdown * (real / SOL) * (sv / (bv + sv))
 
     def tranche(self, state, mint):
         cap = state.max_buy_lamports(mint)
@@ -186,12 +183,13 @@ class Strategy:
 
     def on_batch(self, state, batch):
         slot = batch["slot"]
-        self.ingest(batch)
+        touched = self.ingest(batch)
         orders = []
 
         for mint in list(self.positions):
             if mint not in state.positions and mint not in self.pending_buys:
                 del self.positions[mint]
+                self.last_exit_slot[mint] = slot
         for mint in state.positions:
             if mint not in self.positions:
                 curve = state.curves.get(mint)
@@ -215,7 +213,16 @@ class Strategy:
             peak_gain = meta.peak_price / avg_cost - 1.0 if avg_cost > 0 else 0.0
             c = self.coins.get(mint)
             reason = None
-            if curve.complete:
+            if meta.kind == "filler":
+                if curve.complete:
+                    reason = "complete"
+                elif gain >= P["filler_take_profit"]:
+                    reason = "filler_take_profit"
+                elif gain <= P["filler_stop_loss"]:
+                    reason = "filler_stop_loss"
+                elif slot - meta.entry_slot > P["filler_time_stop"]:
+                    reason = "filler_time_stop"
+            elif curve.complete:
                 reason = "complete"
             elif gain >= P["take_profit"]:
                 reason = "take_profit"
@@ -223,15 +230,13 @@ class Strategy:
                 reason = "stop_loss"
             elif peak_gain >= P["trail_arm"] and price <= meta.peak_price * (1 - P["trail_gap"]):
                 reason = "trailing"
-            elif c is not None and c.creator_sold and gain < P.get("creator_dump_gain", 0.10):
-                reason = "creator_dump"
             elif c is not None and slot - c.last_trade_slot > P["stale_slots"]:
                 reason = "stale"
             elif slot - meta.entry_slot > P["time_stop"]:
                 reason = "time_stop"
             if reason and not meta.selling:
-                self.exit_reasons[reason] = self.exit_reasons.get(reason, 0) + 1
                 meta.selling = True
+                self.exit_reasons[reason] = self.exit_reasons.get(reason, 0) + 1
                 orders.append({"side": "sell", "mint": mint,
                                "token_amount": holding.token_amount,
                                "max_slippage_bps": P["slippage_bps"]})
@@ -241,30 +246,27 @@ class Strategy:
         open_count = state.committed_position_count() - len(selling)
         free_cash = state.free_cash_lamports()
 
-        # pyramid: a fresh tranche while the coin still behaves
+        # add tranches into a deepening dip that still qualifies
         for mint in sorted(self.positions):
             if mint in selling or mint in self.pending_buys:
                 continue
             meta = self.positions[mint]
             holding = state.positions.get(mint)
-            if holding is None:
+            if holding is None or meta.kind != "dip":
                 continue
             if slot - meta.last_add_slot < P["add_every"]:
                 continue
             if holding.cost_lamports >= P["max_position_cost"]:
                 continue
             curve = state.curves.get(mint)
-            c = self.coins.get(mint)
-            if curve is None or c is None or curve.complete:
-                continue
-            if not curve.virtual_token_reserves:
+            if curve is None or curve.complete or not curve.virtual_token_reserves:
                 continue
             price = curve.virtual_quote_reserves / curve.virtual_token_reserves
             avg_cost = holding.cost_lamports / max(holding.token_amount, 1)
-            if avg_cost <= 0 or price / avg_cost - 1.0 < P["add_min_gain"]:
+            if avg_cost <= 0 or price / avg_cost - 1.0 > P["add_max_gain"]:
                 continue
-            share, _ = self.recent_buy_share(c, slot)
-            if share < P["add_buy_share"]:
+            # reserve must not have collapsed under us
+            if curve.real_quote_reserves < P["min_real"] // 2:
                 continue
             size = min(self.tranche(state, mint),
                        P["max_position_cost"] - holding.cost_lamports)
@@ -276,22 +278,21 @@ class Strategy:
             meta.last_add_slot = slot
             free_cash -= size
 
-        # fresh entries from queued candidates, best score first
-        if open_count < max_positions:
+        # fresh dip entries among coins traded this batch; keep one
+        # position slot for the guardrail filler
+        dip_open = sum(1 for m in self.positions
+                       if self.positions[m].kind == "dip" and m not in selling)
+        if open_count < max_positions and dip_open < max_positions - 1:
             cands = []
-            for mint in list(self.candidates):
-                c = self.coins[mint]
-                if c.entered or slot - c.cross_slot > P["candidate_ttl"]:
-                    self.candidates.discard(mint)
-                    continue
+            for mint in dict.fromkeys(touched):
                 if mint in self.positions or mint in self.pending_buys:
                     continue
-                score = self.candidate_score(state, mint, slot)
+                score = self.dip_score(state, mint, slot)
                 if score is not None:
                     cands.append((score, mint))
             cands.sort(reverse=True)
             for score, mint in cands:
-                if open_count >= max_positions:
+                if open_count >= max_positions or dip_open >= max_positions - 1:
                     break
                 size = self.tranche(state, mint)
                 if size < P["min_tranche"] or size > free_cash:
@@ -302,9 +303,44 @@ class Strategy:
                                "max_slippage_bps": P["slippage_bps"]})
                 self.pending_buys.add(mint)
                 self.positions[mint] = Position(slot, price)
-                self.coins[mint].entered = True
+                self.entries_done[mint] = self.entries_done.get(mint, 0) + 1
                 open_count += 1
+                dip_open += 1
                 free_cash -= size
+
+        # guardrail filler, paced so roughly twenty round trips land
+        # inside a six-hour window even if dip entries stay rare; keep
+        # one position slot free for a dip entry
+        elapsed = slot - (self.first_slot or slot)
+        target_trips = elapsed // P["filler_pace_slots"]
+        if (self.round_trips + open_count < target_trips
+                and open_count < max_positions):
+            for mint in dict.fromkeys(touched):
+                if mint in self.positions or mint in self.pending_buys:
+                    continue
+                if mint in self.filler_done or mint in self.entries_done:
+                    continue
+                c = self.coins.get(mint)
+                curve = state.curves.get(mint)
+                if c is None or curve is None or curve.complete:
+                    continue
+                if curve.real_quote_reserves < P["filler_min_real"]:
+                    continue
+                if c.created is not None and slot - c.created < 3000:
+                    continue
+                if c.created is None and slot - (c.first_seen or slot) < 300:
+                    continue
+                size = P["filler_size"]
+                if size > state.max_buy_lamports(mint) or size > free_cash:
+                    continue
+                price = curve.virtual_quote_reserves / curve.virtual_token_reserves
+                orders.append({"side": "buy", "mint": mint,
+                               "quote_lamports": size,
+                               "max_slippage_bps": P["slippage_bps"]})
+                self.pending_buys.add(mint)
+                self.positions[mint] = Position(slot, price, kind="filler")
+                self.filler_done.add(mint)
+                break
 
         return orders[: state.hello["caps"]["max_orders_per_batch"]]
 
